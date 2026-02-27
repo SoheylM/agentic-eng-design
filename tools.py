@@ -1,10 +1,10 @@
 from typing import Annotated
 
 from langchain_community.tools import DuckDuckGoSearchResults
-from langchain_community.tools.tavily_search import TavilySearchResults
 from langchain_community.utilities import ArxivAPIWrapper
 from langchain_core.tools import tool
 from langchain_experimental.utilities import PythonREPL
+from langchain_tavily import TavilySearch
 
 from config import config
 from data_models import DesignState, State
@@ -95,7 +95,7 @@ def arxiv_search_tool(query: Annotated[str, "The search query string for Arxiv p
 
 # Initialize search tools lazily
 def get_tavily_tool():
-    return TavilySearchResults(api_key=config.tavily_api_key, max_results=1)
+    return TavilySearch(api_key=config.tavily_api_key, max_results=1)
 
 
 def get_duckduckgo_tool():
