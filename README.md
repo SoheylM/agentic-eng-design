@@ -38,11 +38,18 @@ cp .env.example .env             # edit with your API keys
 
 ### Configure LLM Backend
 
-Edit `llm_models.py` to use your preferred LLM backend:
-- **OpenAI API**: Set `openai_api_key` and `openai_api_base`
-- **Local vLLM**: Set `openai_api_base="http://localhost:8000/v1"`
-- **Local Ollama**: Set `openai_api_base="http://localhost:11434/v1"`
-- **Local SGLang**: Set `openai_api_base="http://localhost:8002/v1"`
+Configure the backend via environment variables (no code edits required):
+- `MODEL_PROVIDER=openai` for OpenAI API
+- `MODEL_PROVIDER=ollama` for local Ollama
+- `MODEL_PROVIDER=openai_compatible` for local/server OpenAI-compatible endpoints (vLLM/SGLang/custom)
+
+Optional model/base overrides:
+- OpenAI: `OPENAI_MODEL_REASONING`, `OPENAI_MODEL_NON_REASONING`
+- Ollama: `OLLAMA_MODEL_REASONING`, `OLLAMA_MODEL_NON_REASONING`
+- OpenAI-compatible:
+  - `OPENAI_COMPAT_MODEL_REASONING`, `OPENAI_COMPAT_MODEL_NON_REASONING`
+  - `OPENAI_COMPAT_BASE_REASONING`, `OPENAI_COMPAT_BASE_NON_REASONING`
+  - `OPENAI_COMPAT_STRUCTURED_METHOD` (`function_calling` by default)
 
 ## Demo Workflow
 

@@ -48,49 +48,48 @@ def process_tool_calls(ai_msg) -> list[ToolMessage]:
     Extracts and executes any tool calls issued by the LLM in ai_msg,
     returning new messages (ToolMessage or AIMessage) with the tool outputs.
     """
-    tool_calls = None
+    # 1) Prefer native tool call payloads (provider-agnostic)
+    tool_calls = getattr(ai_msg, "tool_calls", None)
 
-    # 1) Try to parse JSON from ai_msg.content
-    try:
-        parsed_content = json.loads(ai_msg.content)
-        print(f"🔍 [DEBUG] Parsed content in process_tool_calls: {parsed_content}")
-        # Handle both dictionary and list formats
-        if isinstance(parsed_content, dict):
-            if parsed_content.get("type") == "function":
-                # Handle nested function structure
+    # 2) Fallback: OpenAI legacy function_call shape in additional_kwargs
+    if not tool_calls and hasattr(ai_msg, "additional_kwargs"):
+        function_call = (ai_msg.additional_kwargs or {}).get("function_call")
+        if function_call and function_call.get("name"):
+            arguments = function_call.get("arguments", {})
+            if isinstance(arguments, str):
+                try:
+                    arguments = json.loads(arguments)
+                except json.JSONDecodeError:
+                    arguments = {}
+            tool_calls = [{"name": function_call["name"], "args": arguments, "id": str(uuid.uuid4())}]
+
+    # 3) Last-resort fallback: parse JSON from content
+    if not tool_calls:
+        try:
+            parsed_content = json.loads(ai_msg.content)
+            print(f"🔍 [DEBUG] Parsed content in process_tool_calls: {parsed_content}")
+            if isinstance(parsed_content, dict) and parsed_content.get("type") == "function":
                 function_data = parsed_content.get("function", {})
                 name = function_data.get("name")
-                if not name:
-                    print("🚨 [DEBUG] Function call missing name field, skipping...")
-                else:
+                if name:
                     tool_calls = [{"name": name, "args": function_data.get("parameters", {}), "id": str(uuid.uuid4())}]
-        elif isinstance(parsed_content, list):
-            # Assume each item in the list is a tool call
-            tool_calls = []
-            for item in parsed_content:
-                if isinstance(item, dict):
-                    # Handle both direct and nested function structures
-                    name = None
-                    args = {}
-
+            elif isinstance(parsed_content, list):
+                parsed_calls = []
+                for item in parsed_content:
+                    if not isinstance(item, dict):
+                        continue
                     if "function" in item:
-                        # Nested structure
                         function_data = item.get("function", {})
                         name = function_data.get("name")
                         args = function_data.get("parameters", {})
                     else:
-                        # Direct structure
                         name = item.get("name")
                         args = item.get("args", {})
-
                     if name:
-                        tool_calls.append({"name": name, "args": args, "id": str(uuid.uuid4())})
-    except (json.JSONDecodeError, TypeError) as e:
-        print(f"🔍 [DEBUG] JSON parsing error: {e}")
-
-    # 2) Or check if the model attached tool_calls in ai_msg.tool_calls
-    if not tool_calls and hasattr(ai_msg, "tool_calls"):
-        tool_calls = ai_msg.tool_calls
+                        parsed_calls.append({"name": name, "args": args, "id": str(uuid.uuid4())})
+                tool_calls = parsed_calls
+        except (json.JSONDecodeError, TypeError) as e:
+            print(f"🔍 [DEBUG] JSON parsing error: {e}")
 
     # If no calls, just return an empty list
     if not tool_calls:
@@ -109,6 +108,11 @@ def process_tool_calls(ai_msg) -> list[ToolMessage]:
                 continue
 
             tool_args = call.get("args", {})
+            if isinstance(tool_args, str):
+                try:
+                    tool_args = json.loads(tool_args)
+                except json.JSONDecodeError:
+                    tool_args = {}
             tool_id = call.get("id", str(uuid.uuid4()))
 
             print("🟡 [DEBUG] Processing tool call:")
