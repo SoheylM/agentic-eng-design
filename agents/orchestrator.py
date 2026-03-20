@@ -1,6 +1,6 @@
+import os
 from typing import Literal
 
-from IPython.display import Markdown, display
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langgraph.types import Command, Send
 
@@ -24,9 +24,7 @@ def orchestrator_node(state: State) -> Command[Literal["worker"]]:
 
     messages = [
         SystemMessage(CIA_PROMPT),
-        HumanMessage(
-            state.orchestrator_orders[-1]
-        ),  # TODO: check it does not bug with removal of [] in generation agent
+        HumanMessage(state.orchestrator_orders[-1]),
         HumanMessage(
             "Based on these orders, decompose the problem into engineering tasks. "
             "Return the tasks in JSON format using the OrchestratorDecision schema."
@@ -34,9 +32,21 @@ def orchestrator_node(state: State) -> Command[Literal["worker"]]:
     ]
 
     print("🟢 Invoking CIA model to generate tasks...")
-    cia_output = cia_model.invoke(messages)
+    cia_output = None
+    try:
+        cia_output = cia_model.invoke(messages)
+    except Exception as e:
+        print(f"⚠️ Orchestrator structured output failed: {e}")
 
-    display(Markdown(f"**CIA Response:** {cia_output.response}"))
+    if cia_output is None:
+        return Command(
+            update={
+                "messages": [AIMessage(content="⚠️ Orchestrator output unavailable; resuming caller without tasks.")]
+            },
+            goto=state.current_requesting_agent,
+        )
+
+    print(f"🧾 CIA response: {cia_output.response}")
 
     if not cia_output.research_tasks:
         print("⚠️ No tasks generated. Returning to specialized agent.")
@@ -52,13 +62,16 @@ def orchestrator_node(state: State) -> Command[Literal["worker"]]:
 
     # Inject return_to_agent into all tasks
     # We are sure that agent name is correct
-    for task in cia_output.research_tasks:
+    max_tasks = int(os.getenv("MAX_ORCH_TASKS", "3"))
+    tasks = list(cia_output.research_tasks)[:max_tasks]
+    for task in tasks:
         task.return_to_agent = state.current_requesting_agent
+        task.step_index = state.current_step_index
 
-    task_count = len(cia_output.research_tasks)
+    task_count = len(tasks)
     print(f"🟢 Dispatching {task_count} tasks to Worker Agents.")
 
     return Command(
         update={"messages": [AIMessage(content=cia_output.response)], "current_tasks_count": task_count},
-        goto=[Send("worker", task) for task in cia_output.research_tasks],
+        goto=[Send("worker", task) for task in tasks],
     )

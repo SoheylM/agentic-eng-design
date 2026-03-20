@@ -6,6 +6,7 @@ from langchain_openai import ChatOpenAI
 
 from data_models import (
     CahierDesCharges,
+    DSGListOutput,
     EvolutionOutput,
     GraphDesignerPlan,
     MetaReviewOutput,
@@ -55,9 +56,13 @@ def _build_base_model(llm_type: str, temperature: float, seed: int):
             "OLLAMA_MODEL_REASONING" if llm_type == "reasoning" else "OLLAMA_MODEL_NON_REASONING",
             "llama3.1:8b",
         )
+        ollama_reasoning = os.getenv("OLLAMA_REASONING", "false").strip().lower() in {"1", "true", "yes", "on"}
         return ChatOllama(
             model=model_name,
             temperature=temperature,
+            base_url=os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434"),
+            num_predict=int(os.getenv("OLLAMA_MAX_TOKENS", "1024")),
+            reasoning=ollama_reasoning,
         )
 
     # Default: OpenAI-compatible API (local vLLM, SGLang, etc.)
@@ -85,21 +90,26 @@ def _structured_method_for_provider() -> str:
     """Return the preferred structured-output mode for the active provider."""
     provider = _resolve_provider()
     if provider == "openai":
-        return "json_schema"
+        # OpenAI json_schema mode can reject complex nested schemas used by this repo.
+        # function_calling is more robust for our Pydantic models.
+        return os.getenv("OPENAI_STRUCTURED_METHOD", "function_calling")
     if provider == "ollama":
-        return "json_mode"
+        return os.getenv("OLLAMA_STRUCTURED_METHOD", "json_schema")
     return os.getenv("OPENAI_COMPAT_STRUCTURED_METHOD", "function_calling")
 
 
-def _with_structured_output(model: Any, schema: type, method: str):
+def _with_structured_output(model: Any, schema: type, method: str, include_raw: bool = False):
     """
     Build a structured-output wrapper with a safe fallback for providers that do not
     support a specific method value.
     """
     try:
-        return model.with_structured_output(schema, method=method)
+        return model.with_structured_output(schema, method=method, include_raw=include_raw)
     except TypeError:
-        return model.with_structured_output(schema)
+        try:
+            return model.with_structured_output(schema, method=method)
+        except TypeError:
+            return model.with_structured_output(schema)
 
 
 def _bind_tools_safely(model: Any):
@@ -125,6 +135,7 @@ def configure_models(llm_type: str, temperature: float, seed: int):
     global base_model
 
     # Configure provider-aware base model
+    provider = _resolve_provider()
     base_model = _build_base_model(llm_type=llm_type, temperature=temperature, seed=seed)
     structured_method = _structured_method_for_provider()
 
@@ -149,8 +160,21 @@ def configure_models(llm_type: str, temperature: float, seed: int):
     synthesizer_llm = _with_structured_output(base_model, SynthesizerOutput, structured_method)
 
     # 2-Agent System Models
-    pair_generation_agent = _with_structured_output(base_model, ProposalsOutput, structured_method)
-    pair_reflection_agent = _with_structured_output(base_model, ReflectionPairOutput, structured_method)
+    pair_generation_include_raw = provider in {"ollama", "openai_compatible"}
+    pair_reflection_include_raw = provider in {"ollama", "openai_compatible"}
+    pair_generation_schema = DSGListOutput if provider in {"ollama", "openai_compatible"} else ProposalsOutput
+    pair_generation_agent = _with_structured_output(
+        base_model,
+        pair_generation_schema,
+        structured_method,
+        include_raw=pair_generation_include_raw,
+    )
+    pair_reflection_agent = _with_structured_output(
+        base_model,
+        ReflectionPairOutput,
+        structured_method,
+        include_raw=pair_reflection_include_raw,
+    )
 
 
 # Default models for backward compatibility

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime
 from typing import Literal
 
@@ -28,6 +29,18 @@ def supervisor_node(state: State) -> Command[Literal["generation", END]]:
         print("⚠️  no Cahier des Charges → END")
         return Command(goto=END)
 
+    max_supervisor_steps = int(os.getenv("MAX_SUPERVISOR_STEPS", "0"))
+    if max_supervisor_steps > 0 and state.supervisor_visit_counter >= max_supervisor_steps:
+        print(f"🛑 Reached MAX_SUPERVISOR_STEPS={max_supervisor_steps}; terminating workflow by safety limit")
+        return Command(
+            update={
+                "redo_work": True,
+                "redo_reason": f"Terminated after reaching MAX_SUPERVISOR_STEPS={max_supervisor_steps}.",
+                "supervisor_status": f"terminated_by_limit_{datetime.utcnow().isoformat(timespec='seconds')}",
+            },
+            goto=END,
+        )
+
     dsg = state.design_graph_history[-1] if state.design_graph_history else DesignState()
     cdc = state.cahier_des_charges
     cdc_js = cdc.model_dump_json() if isinstance(cdc, CahierDesCharges) else json.dumps(cdc or {}, indent=2)
@@ -38,11 +51,13 @@ def supervisor_node(state: State) -> Command[Literal["generation", END]]:
     )
 
     # 2) Invoke structured LLM for decision -----------------------------------------
-    decision: SupervisorDecision = supervisor_model.invoke(
-        [
-            SystemMessage(content=SUPERVISOR_PROMPT),
-            HumanMessage(
-                content=f"""
+    decision = None
+    try:
+        decision = supervisor_model.invoke(
+            [
+                SystemMessage(content=SUPERVISOR_PROMPT),
+                HumanMessage(
+                    content=f"""
 ### Current Design State:
 {summarize_design_state_func(dsg)}
 
@@ -54,9 +69,19 @@ def supervisor_node(state: State) -> Command[Literal["generation", END]]:
 
 ### Your Last Instructions:
 {last_instructions}"""
-            ),
-        ]
-    )
+                ),
+            ]
+        )
+    except Exception as e:
+        print(f"⚠️  supervisor structured output failed: {e}")
+
+    if decision is None:
+        decision = SupervisorDecision(
+            step_completed=bool(state.design_graph_history),
+            instructions="Proceed with generation and provide concise structured outputs.",
+            reason_for_iteration="Fallback supervisor decision due structured-output failure.",
+            workflow_complete=False,
+        )
 
     status = "✅" if decision.step_completed else "🔄"
     print(f"{status} Design State: {'Complete' if decision.step_completed else 'Needs iteration'}")

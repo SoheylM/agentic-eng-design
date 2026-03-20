@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 from typing import Literal
 
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -12,6 +13,20 @@ from data_models import (
 from llm_models import coder_agent
 from prompts import CODER_PROMPT
 from utils import separate_think_tags
+
+
+def _looks_like_python(code: str) -> bool:
+    payload = (code or "").strip()
+    if not payload:
+        return False
+    # Guard against local-model reasoning dumps being inserted as code.
+    if payload.lower().startswith("# reasoning process"):
+        return False
+    try:
+        ast.parse(payload)
+        return True
+    except Exception:
+        return False
 
 
 def coder_node(state: State) -> Command[Literal["reflection"]]:
@@ -69,9 +84,15 @@ Current Python Code:
                 # separate_think_tags returns (think_content, rest_content) where rest_content is the Python code
                 think_content, python_code = separate_think_tags(llm_resp.content)
 
-                # Update the model's python code
-                model.python_code = python_code
-                model.coder_notes = think_content
+                # Keep previous code when the model emits non-code text.
+                if _looks_like_python(python_code):
+                    model.python_code = python_code
+                    model.coder_notes = think_content
+                else:
+                    model.coder_notes = (
+                        think_content
+                        + "\n[warning] Coder output was not valid Python; retained previous implementation."
+                    ).strip()
 
     print("   ✅ coding complete → reflection")
     return Command(

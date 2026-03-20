@@ -11,6 +11,8 @@ def validate_dsg(dsg: DesignState) -> tuple[bool, str]:
     # Check if nodes exist
     if not dsg.nodes:
         return False, "DSG has no nodes"
+    if not dsg.edges:
+        return False, "DSG has no edges"
 
     # Check if edges are properly formatted
     for edge in dsg.edges:
@@ -60,6 +62,22 @@ def sanitize_dsg(dsg: DesignState) -> DesignState | None:
         # Create a new DSG to store sanitized data
         sanitized = DesignState(nodes={}, edges=[])
 
+        # 0. Recover node shells from edge-only graphs (common LLM failure mode)
+        if not dsg.nodes and dsg.edges:
+            recovered_nodes = {}
+            for edge in dsg.edges:
+                if isinstance(edge, list) and len(edge) >= 2:
+                    for node_id in (str(edge[0]), str(edge[1])):
+                        if node_id not in recovered_nodes:
+                            recovered_nodes[node_id] = DesignNode(
+                                node_id=node_id,
+                                node_kind="component",
+                                name=node_id,
+                                description="Auto-generated placeholder node from edge-only proposal.",
+                                embodiment={"principle": "placeholder"},
+                            )
+            dsg = DesignState(nodes=recovered_nodes, edges=dsg.edges)
+
         # 1. Fix node IDs and ensure they're unique
         node_id_map = {}  # old_id -> new_id
         for old_id, node in dsg.nodes.items():
@@ -92,6 +110,13 @@ def sanitize_dsg(dsg: DesignState) -> DesignState | None:
 
                 seen_edges.add(edge_tuple)
                 sanitized.edges.append([new_source, new_target])
+
+        # 2b. If the model produced disconnected node list without edges,
+        # create a simple chain so the proposal remains structurally usable.
+        if not sanitized.edges and len(sanitized.nodes) > 1:
+            ordered = list(sanitized.nodes.keys())
+            for i in range(len(ordered) - 1):
+                sanitized.edges.append([ordered[i], ordered[i + 1]])
 
         # 3. Validate the sanitized DSG
         is_valid, error_msg = validate_dsg(sanitized)

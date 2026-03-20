@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import os
 from typing import Literal
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from langgraph.types import Command
 
 from data_models import (
+    DesignNode,
     DesignState,
+    PhysicsModel,
     Proposal,  # full life-cycle container
     SingleProposal,  # title + DSG
     State,
@@ -20,6 +23,63 @@ from utils import remove_think_tags
 from validation import filter_valid_proposals  # Import our validation functions
 
 
+def _truncate_text(text: str, max_chars: int = 1200) -> str:
+    payload = (text or "").strip()
+    if len(payload) <= max_chars:
+        return payload
+    return payload[:max_chars].rstrip() + "\n...[truncated]..."
+
+
+def _build_fallback_proposal() -> SingleProposal:
+    """Deterministic non-empty DSG used when the model returns unusable proposals."""
+    intake_id = "n-intake"
+    filter_id = "n-filter"
+    storage_id = "n-storage"
+
+    flow_model = PhysicsModel(
+        name="gravity_flow_estimate",
+        equations="Q = Cd * A * sqrt(2 * g * h)",
+        coding_directives="Estimate gravity-driven flow rate from head and orifice area.",
+        python_code=(
+            "import math\n\n"
+            "def gravity_flow(cd: float, area_m2: float, head_m: float, g: float = 9.81) -> float:\n"
+            "    return cd * area_m2 * math.sqrt(2.0 * g * max(head_m, 0.0))\n"
+        ),
+        assumptions=["Incompressible flow", "Steady state", "Negligible entrance losses"],
+        status="draft",
+    )
+
+    fallback_state = DesignState(
+        nodes={
+            intake_id: DesignNode(
+                node_id=intake_id,
+                node_kind="source",
+                name="Raw Water Intake",
+                description="Captures influent water before pretreatment.",
+                linked_reqs=["SR-1", "SR-2"],
+            ),
+            filter_id: DesignNode(
+                node_id=filter_id,
+                node_kind="process",
+                name="Gravity Filter Column",
+                description="Multi-stage filtration with media and optional carbon polishing.",
+                linked_reqs=["SR-2", "SR-4", "SR-5"],
+                physics_models=[flow_model],
+            ),
+            storage_id: DesignNode(
+                node_id=storage_id,
+                node_kind="sink",
+                name="Treated Water Storage",
+                description="Covered container with spigot to reduce recontamination risk.",
+                linked_reqs=["SR-6", "SR-7"],
+            ),
+        },
+        edges=[[intake_id, filter_id], [filter_id, storage_id]],
+        workflow_complete=False,
+    )
+    return SingleProposal(title="Fallback gravity-fed filtration DSG", content=fallback_state)
+
+
 def generation_node(state: State) -> Command[Literal["orchestrator", "coder"]]:
     """
     • Generates *N* DSG proposals (defined in GE_PROMPT_STRUCTURED).
@@ -28,6 +88,13 @@ def generation_node(state: State) -> Command[Literal["orchestrator", "coder"]]:
       to the previous implementation.
     """
     print("\n🔧 [GEN] Generation node")
+    allow_synthetic_fallback = os.getenv("ALLOW_SYNTHETIC_FALLBACK_DSG", "false").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    used_synthetic_fallback = False
 
     # ── Counters ────────────────────────────────────────────────────────────
     iter_now = state.generation_iteration
@@ -58,7 +125,9 @@ def generation_node(state: State) -> Command[Literal["orchestrator", "coder"]]:
 
     if analyses:
         print(f"Integrating {len(analyses)} worker analyses")
-        analysis_block = "\n\n---\n\n".join(f"From *{a.from_task}*:\n{a.content}" for a in analyses)
+        analysis_block = "\n\n---\n\n".join(
+            f"From *{a.from_task}*:\n{_truncate_text(a.content, max_chars=1200)}" for a in analyses
+        )
         human_msg = f"""
 Supervisor instructions: {sup_instr}
 
@@ -86,14 +155,30 @@ Generate **DSG proposals**.
 """
 
     # ── LLM call (structured) ──────────────────────────────────────────────
-    llm_out = generation_agent.invoke(
-        [
-            SystemMessage(content=GE_PROMPT_STRUCTURED),
-            HumanMessage(content=human_msg.strip()),
-        ]
-    )
+    llm_out = None
+    try:
+        llm_out = generation_agent.invoke(
+            [
+                SystemMessage(content=GE_PROMPT_STRUCTURED),
+                HumanMessage(content=human_msg.strip()),
+            ]
+        )
+    except Exception as e:
+        print(f"❌ Generation structured output failed: {e}")
+        llm_out = None
 
-    dsg_proposals: list[SingleProposal] = llm_out.proposals
+    if llm_out is None or not hasattr(llm_out, "proposals"):
+        if not allow_synthetic_fallback:
+            raise RuntimeError(
+                "Generation returned empty/unparsed structured output. "
+                "Set ALLOW_SYNTHETIC_FALLBACK_DSG=true to allow placeholder fallback proposals."
+            )
+        print("⚠️  Generation returned empty/unparsed output; using fallback DSG proposal")
+        dsg_proposals = [_build_fallback_proposal()]
+        used_synthetic_fallback = True
+    else:
+        dsg_proposals = llm_out.proposals
+
     print(f"LLM returned {len(dsg_proposals)} DSGs")
 
     # Validate and sanitize proposals
@@ -103,13 +188,14 @@ Generate **DSG proposals**.
         dsg_proposals = valid_proposals
         if not dsg_proposals:
             print("❌ No valid proposals remaining after filtering")
-            return Command(
-                update={
-                    "generation_notes": ["No valid proposals generated. Retrying..."],
-                    "generation_iteration": iter_now + 1,
-                },
-                goto="generation",
-            )
+            if not allow_synthetic_fallback:
+                raise RuntimeError(
+                    "All generated proposals were invalid after sanitization. "
+                    "Set ALLOW_SYNTHETIC_FALLBACK_DSG=true to allow placeholder fallback proposals."
+                )
+            dsg_proposals = [_build_fallback_proposal()]
+            used_synthetic_fallback = True
+            print("⚠️  Using deterministic fallback DSG proposal")
 
     # ── Wrap into long-term `Proposal` objects and update State ────────────
     new_entries: list[Proposal] = [
@@ -147,10 +233,14 @@ Generate **DSG proposals**.
 
     # Otherwise go straight to coder
     print(" ✅ generation complete → coder")
+    notes = [f"Finished gen-iter {iter_now}"]
+    if used_synthetic_fallback:
+        notes.append("Synthetic fallback DSG was used for this iteration.")
+
     return Command(
         update={
             "proposals": new_entries,
-            "generation_notes": [f"Finished gen-iter {iter_now}"],
+            "generation_notes": notes,
             "generation_iteration": iter_now,  # keep counter
         },
         goto="coder",
@@ -160,6 +250,13 @@ Generate **DSG proposals**.
 # --------------------------------------------------------------------------
 def _need_more_research(props: list[SingleProposal], state: State) -> str | None:
     """Ask a reasoning LLM whether extra data/tools are required."""
+    if os.getenv("ENABLE_RESEARCH_REQUESTS", "true").strip().lower() in {"0", "false", "no", "off"}:
+        return None
+
+    if any(a.called_by_agent == "generation" for a in state.analyses):
+        print("Generation research already available for this step; skipping extra research request")
+        return None
+
     sup_instr = state.supervisor_instructions[-1] if state.supervisor_instructions else "No instructions."
     cdc_text = state.cahier_des_charges or "No Cahier des Charges."
 
@@ -177,7 +274,11 @@ If yes, output a SINGLE clear task for the orchestrator.
 If no, answer exactly:  "No additional research is needed."
 """
 
-    resp = base_model.invoke([SystemMessage(content=GEN_RESEARCH_PROMPT), HumanMessage(content=question)]).content
+    try:
+        resp = base_model.invoke([SystemMessage(content=GEN_RESEARCH_PROMPT), HumanMessage(content=question)]).content
+    except Exception as e:
+        print(f"Research decision failed ({e}); skipping extra research")
+        return None
     resp_clean = remove_think_tags(resp).strip()
 
     if resp_clean.lower().startswith("no additional research"):

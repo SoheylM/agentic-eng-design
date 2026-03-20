@@ -1,12 +1,31 @@
 from __future__ import annotations
 
+import json
 import operator
 import uuid
+from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Annotated, Literal
 
 from langchain_core.messages import BaseMessage
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+
+def _parse_json_like_str(text: str):
+    """Parse strict JSON first, then YAML for permissive provider payloads."""
+    payload = text.strip()
+    if not payload:
+        return None
+    try:
+        return json.loads(payload)
+    except Exception:
+        pass
+    try:
+        import yaml
+
+        return yaml.safe_load(payload)
+    except Exception:
+        return None
 
 
 # ────────────────────────────────────────────────
@@ -34,10 +53,11 @@ class PhysicsModel(BaseModel):
 class Embodiment(BaseModel):
     """Concrete physical realisation of a (sub)function."""
 
-    principle: str = Field(..., description="Technology keyword - e.g. 'reverse-osmosis', 'airfoil NACA0012'.")
+    principle: str = Field("", description="Technology keyword - e.g. 'reverse-osmosis', 'airfoil NACA0012'.")
     description: str = Field("", description="1-3 sentence narrative of how the embodiment works.")
-    design_parameters: dict[str, float] = Field(
-        default_factory=dict, description="Key variables WITH units, e.g. {'area_m2': 2.5}."
+    design_parameters: dict[str, float | int | str | bool] = Field(
+        default_factory=dict,
+        description="Key variables WITH units (numeric or categorical), e.g. {'area_m2': 2.5, 'material': 'PET'}.",
     )
     cost_estimate: float = Field(-1.0, description="USD (-1.0 → not yet estimated).")
     mass_estimate: float = Field(-1.0, description="kg (-1.0 → not yet estimated).")
@@ -92,6 +112,75 @@ class DesignState(BaseModel):
         False,
         description="Indicates whether the workflow is complete. Leave it to False as only the Supervisor can set it to True.",
     )
+
+    @field_validator("nodes", mode="before")
+    @classmethod
+    def _coerce_nodes(cls, value):
+        """
+        Accept both canonical dict format and common LLM list-of-node variants.
+        This makes structured outputs more portable across providers/models.
+        """
+        if isinstance(value, dict):
+            return value
+        if not isinstance(value, list):
+            return {}
+
+        out: dict[str, dict] = {}
+        for raw in value:
+            if not isinstance(raw, dict):
+                continue
+
+            node_id = raw.get("node_id") or raw.get("id") or str(uuid.uuid4())
+            node_kind = raw.get("node_kind") or raw.get("type") or "component"
+            name = raw.get("name") or str(node_id)
+            description = raw.get("description", "")
+
+            node_payload = {
+                "node_id": node_id,
+                "node_kind": node_kind,
+                "name": name,
+                "description": description,
+                "linked_reqs": raw.get("linked_reqs", []),
+                "tags": raw.get("tags", []),
+            }
+
+            # Promote common flat fields into embodiment payload when present.
+            if "embodiment" in raw and isinstance(raw["embodiment"], dict):
+                node_payload["embodiment"] = raw["embodiment"]
+            elif any(k in raw for k in ("material", "embodiment_principle", "parameters", "design_parameters")):
+                node_payload["embodiment"] = {
+                    "principle": raw.get("embodiment_principle", node_kind),
+                    "description": description,
+                    "design_parameters": raw.get("parameters") or raw.get("design_parameters") or {},
+                }
+                if "material" in raw:
+                    node_payload["embodiment"]["design_parameters"]["material"] = raw["material"]
+
+            out[str(node_id)] = node_payload
+
+        return out
+
+    @field_validator("edges", mode="before")
+    @classmethod
+    def _coerce_edges(cls, value):
+        """
+        Accept canonical [[src, dst], ...] and common dict-edge variants
+        like {source: ..., target: ...}.
+        """
+        if not isinstance(value, list):
+            return []
+
+        out: list[list[str]] = []
+        for edge in value:
+            if isinstance(edge, list) and len(edge) >= 2:
+                out.append([str(edge[0]), str(edge[1])])
+                continue
+            if isinstance(edge, dict):
+                src = edge.get("source") or edge.get("src") or edge.get("source_id")
+                dst = edge.get("target") or edge.get("dst") or edge.get("target_id")
+                if src is not None and dst is not None:
+                    out.append([str(src), str(dst)])
+        return out
 
 
 # ────────────────────────────────────────────────
@@ -258,6 +347,7 @@ class EngineeringTask(BaseModel):
     topic: str = Field(description="Concise title of the engineering task.")
     description: str = Field(description="Detailed explanation of the task, its objectives, and expected outputs.")
     return_to_agent: str = Field(description="Name of the specialized agent to return the analysis to.")
+    step_index: int = Field(0, description="Design step index associated with this task.")
 
 
 class OrchestratorDecision(BaseModel):
@@ -365,9 +455,89 @@ class SingleProposal(BaseModel):
     title: str = Field(..., description="Concise human-readable summary")
     content: DesignState = Field(..., description="A complete Design-State Graph (DSG) proposal")
 
+    @field_validator("content", mode="before")
+    @classmethod
+    def _coerce_content(cls, value):
+        """
+        Accept content payloads as dicts or stringified JSON/YAML.
+        Some providers return `content` as a serialized string in tool args.
+        """
+        if isinstance(value, dict):
+            return value
+
+        if isinstance(value, str):
+            parsed = _parse_json_like_str(value)
+            if isinstance(parsed, dict):
+                return parsed
+
+        return value
+
 
 class ProposalsOutput(BaseModel):
     proposals: list[SingleProposal]
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_provider_shapes(cls, value):
+        """
+        Accept common provider/model variants:
+        - canonical {"proposals": [...]}
+        - bare list of proposals
+        - single proposal object {"title": ..., "content": ...}
+        - bare DSG object {"nodes": ..., "edges": ...}
+        """
+        if isinstance(value, list):
+            return {"proposals": value}
+
+        if not isinstance(value, dict):
+            return value
+
+        if "proposals" in value:
+            proposals = value["proposals"]
+            if isinstance(proposals, dict):
+                value["proposals"] = [proposals]
+                proposals = value["proposals"]
+            if isinstance(proposals, list):
+                normalized: list = []
+                for item in proposals:
+                    if not isinstance(item, dict):
+                        normalized.append(item)
+                        continue
+                    content = item.get("content")
+                    if isinstance(content, str):
+                        parsed_content = _parse_json_like_str(content)
+                        if isinstance(parsed_content, dict):
+                            item = {**item, "content": parsed_content}
+                    normalized.append(item)
+                value["proposals"] = normalized
+            return value
+
+        if "content" in value:
+            title = value.get("title") or "Generated proposal"
+            return {"proposals": [{"title": title, "content": value["content"]}]}
+
+        # Some local models return {"design_states": [...], ...}
+        if isinstance(value.get("design_states"), list):
+            proposals: list[dict] = []
+            for idx, state in enumerate(value["design_states"]):
+                if not isinstance(state, dict):
+                    continue
+                title = (
+                    state.get("title")
+                    or state.get("design_state_id")
+                    or state.get("system_name")
+                    or f"Generated proposal {idx + 1}"
+                )
+                proposals.append({"title": str(title), "content": state})
+            if proposals:
+                return {"proposals": proposals}
+
+        # Treat top-level DSG payload as a single proposal.
+        if "nodes" in value or "edges" in value:
+            title = value.get("title") or value.get("system_name") or "Generated proposal"
+            return {"proposals": [{"title": title, "content": value}]}
+
+        return value
 
 
 class CoderOutput(BaseModel):
@@ -402,6 +572,37 @@ class ReflectionPairOutput(BaseModel):
     reflections: list[SingleReflectionPair] = Field(
         default_factory=list, description="List of reflection items for each proposal"
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_provider_shapes(cls, value):
+        if not isinstance(value, dict):
+            return value
+
+        out = dict(value)
+
+        # Local models sometimes return serialized lists/objects.
+        reflections = out.get("reflections")
+        if isinstance(reflections, str):
+            parsed = _parse_json_like_str(reflections)
+            if isinstance(parsed, list):
+                out["reflections"] = parsed
+
+        selected = out.get("selected_proposal_index")
+        if isinstance(selected, str):
+            with suppress(Exception):
+                out["selected_proposal_index"] = int(selected.strip())
+
+        wf = out.get("workflow_complete")
+        if isinstance(wf, str):
+            low = wf.strip().lower()
+            if low in {"true", "false"}:
+                out["workflow_complete"] = low == "true"
+
+        if out.get("detailed_summary_for_graph") is None:
+            out["detailed_summary_for_graph"] = ""
+
+        return out
 
 
 class SingleRanking(BaseModel):

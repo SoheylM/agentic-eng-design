@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import uuid
 from datetime import UTC, datetime
@@ -96,8 +97,14 @@ def process_tool_calls(ai_msg) -> list[ToolMessage]:
         print("🔍 [DEBUG] No tool calls detected.")
         return []
 
+    max_tool_calls = int(os.getenv("MAX_TOOL_CALLS_PER_MESSAGE", "6"))
+    if len(tool_calls) > max_tool_calls:
+        print(f"⚠️ [DEBUG] Truncating tool calls from {len(tool_calls)} to {max_tool_calls}")
+        tool_calls = tool_calls[:max_tool_calls]
+
     print("🔧 [DEBUG] Tool calls detected. Processing...\n")
     new_messages = []
+    arxiv_rate_limited = False
 
     for call in tool_calls:
         try:
@@ -145,8 +152,13 @@ def process_tool_calls(ai_msg) -> list[ToolMessage]:
                         )
 
                 elif tool_name == "arxiv_search":
-                    print("🟠 [DEBUG] Invoking Arxiv Search Tool...")
-                    tool_output = arxiv_search_tool.invoke(tool_args)
+                    if arxiv_rate_limited:
+                        tool_output = "Skipped arXiv call because a previous arXiv request was rate-limited (HTTP 429)."
+                    else:
+                        print("🟠 [DEBUG] Invoking Arxiv Search Tool...")
+                        tool_output = arxiv_search_tool.invoke(tool_args)
+                        if "HTTP 429" in str(tool_output):
+                            arxiv_rate_limited = True
 
                 elif tool_name == "add_node":
                     print("🟠 [DEBUG] Invoking Add Node Tool...")
