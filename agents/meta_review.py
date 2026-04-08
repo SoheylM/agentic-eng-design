@@ -24,7 +24,6 @@ def meta_review_node(state: State) -> Command[Literal["supervisor"]]:
     • Selects the best overall solution from the list of proposals
     • Appends the selected DSG to `design_graph_history`
     """
-    print("Hello World! 🌍")
     print("\n🔎 [META] Meta-Review node")
 
     it_now = state.meta_review_iteration
@@ -75,11 +74,13 @@ def meta_review_node(state: State) -> Command[Literal["supervisor"]]:
     ]
 
     # ── LLM call ────────────────────────────────────────────────────────────
-    llm_resp = meta_reviewer_agent.invoke(
-        [
-            SystemMessage(content=ME_PROMPT),
-            HumanMessage(
-                content=f"""
+    llm_resp = None
+    try:
+        llm_resp = meta_reviewer_agent.invoke(
+            [
+                SystemMessage(content=ME_PROMPT),
+                HumanMessage(
+                    content=f"""
 Supervisor instructions:
 {sup_instr}
 
@@ -92,9 +93,30 @@ Here are the DSG proposals with their rankings and reflection feedback:
 Analyze these proposals considering the rankings and the feedback as objectives.
 Return your final decisions.
 """
-            ),
-        ]
-    )
+                ),
+            ]
+        )
+    except Exception as e:
+        print(f"   ⚠️  meta-review structured output failed: {e}")
+
+    if llm_resp is None or not hasattr(llm_resp, "selected_proposal_index"):
+        print("   ⚠️  meta-review returned empty/unparsed output; using fallback selection")
+        fallback_idx = 0
+        if recent_props:
+            fallback_idx = max(
+                range(len(recent_props)),
+                key=lambda i: recent_props[i].grade if recent_props[i].grade is not None else float("-inf"),
+            )
+        chosen_dsg = recent_props[fallback_idx].content
+        return Command(
+            update={
+                "selected_proposal_index": fallback_idx,
+                "meta_review_notes": ["Fallback meta-review: selected highest-ranked proposal."],
+                "meta_review_iteration": it_now,
+                "design_graph_history": [chosen_dsg],
+            },
+            goto="supervisor",
+        )
 
     print(f"   • LLM returned decisions for {len(llm_resp.decisions)} proposals")
 

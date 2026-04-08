@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Literal
 
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -74,20 +75,35 @@ def reflection_node(state: State) -> Command[Literal["orchestrator", "ranking"]]
     ]
 
     # ---------------------------------------------------------------- LLM call
-    llm_resp = reflection_agent.invoke(
-        [
-            SystemMessage(content=REFLECTION_PROMPT),
-            HumanMessage(
-                content=(
-                    f"Supervisor instructions: {sup_instr}\n\n"
-                    f"Cahier des Charges: {cdc_text}\n\n"
-                    "# Design-State Graph proposals\n\n"
-                    + "\n\n".join(full_summaries)
-                    + "\n\nProvide structured feedback for **each** proposal."
-                )
-            ),
-        ]
-    )
+    llm_resp = None
+    try:
+        llm_resp = reflection_agent.invoke(
+            [
+                SystemMessage(content=REFLECTION_PROMPT),
+                HumanMessage(
+                    content=(
+                        f"Supervisor instructions: {sup_instr}\n\n"
+                        f"Cahier des Charges: {cdc_text}\n\n"
+                        "# Design-State Graph proposals\n\n"
+                        + "\n\n".join(full_summaries)
+                        + "\n\nProvide structured feedback for **each** proposal."
+                    )
+                ),
+            ]
+        )
+    except Exception as e:
+        print(f"   ⚠️  reflection structured output failed: {e}")
+
+    if llm_resp is None or not hasattr(llm_resp, "reflections"):
+        print("   ⚠️  reflection returned empty/unparsed output → ranking")
+        return Command(
+            update={
+                "reflection_notes": ["Structured reflection unavailable; proceeding without critique."],
+                "reflection_iteration": iter_now,
+                "current_tasks_count": 0,
+            },
+            goto="ranking",
+        )
 
     print(f"   • LLM returned {len(llm_resp.reflections)} feedback items")
 
@@ -136,6 +152,13 @@ def _need_more_research_reflection(
     state: State,
 ) -> str | None:
     """Ask a reasoning LLM whether the critiques require extra research."""
+    if os.getenv("ENABLE_RESEARCH_REQUESTS", "true").strip().lower() in {"0", "false", "no", "off"}:
+        return None
+
+    if any(a.called_by_agent == "reflection" for a in state.analyses):
+        print("   • reflection research already available; skipping extra research")
+        return None
+
     sup_instr = state.supervisor_instructions[-1] if state.supervisor_instructions else "No instructions."
     cdc_text = state.cahier_des_charges or "No Cahier des Charges."
 
@@ -160,12 +183,16 @@ If yes, output ONE clear task for the Orchestrator.
 If no, answer exactly:  "No additional research is needed."
 """
 
-    resp = base_model.invoke(
-        [
-            SystemMessage(content=RESEARCH_PROMPT_REFLECTION),
-            HumanMessage(content=question),
-        ]
-    ).content
+    try:
+        resp = base_model.invoke(
+            [
+                SystemMessage(content=RESEARCH_PROMPT_REFLECTION),
+                HumanMessage(content=question),
+            ]
+        ).content
+    except Exception as e:
+        print(f"   • reflection research decision failed ({e}); skipping extra research")
+        return None
     resp_clean = remove_think_tags(resp).strip()
 
     if resp_clean.lower().startswith("no additional research"):

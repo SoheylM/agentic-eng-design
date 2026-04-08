@@ -38,11 +38,31 @@ cp .env.example .env             # edit with your API keys
 
 ### Configure LLM Backend
 
-Edit `llm_models.py` to use your preferred LLM backend:
-- **OpenAI API**: Set `openai_api_key` and `openai_api_base`
-- **Local vLLM**: Set `openai_api_base="http://localhost:8000/v1"`
-- **Local Ollama**: Set `openai_api_base="http://localhost:11434/v1"`
-- **Local SGLang**: Set `openai_api_base="http://localhost:8002/v1"`
+Configure the backend via environment variables (no code edits required):
+- `MODEL_PROVIDER=openai` for OpenAI API
+- `MODEL_PROVIDER=ollama` for local Ollama
+- `MODEL_PROVIDER=openai_compatible` for local/server OpenAI-compatible endpoints (vLLM/SGLang/custom)
+
+Optional model/base overrides:
+- OpenAI: `OPENAI_MODEL_REASONING`, `OPENAI_MODEL_NON_REASONING`
+  - Structured output mode: `OPENAI_STRUCTURED_METHOD` (default: `function_calling`)
+- Ollama: `OLLAMA_MODEL_REASONING`, `OLLAMA_MODEL_NON_REASONING`
+  - Optional: `OLLAMA_BASE_URL` (default: `http://127.0.0.1:11434`)
+  - Optional: `OLLAMA_MAX_TOKENS` (default: `1024`)
+  - Optional: `OLLAMA_REASONING` (`false` by default, set `true` to enable reasoning mode)
+  - Structured output mode: `OLLAMA_STRUCTURED_METHOD` (default: `json_schema`)
+- OpenAI-compatible:
+  - `OPENAI_COMPAT_MODEL_REASONING`, `OPENAI_COMPAT_MODEL_NON_REASONING`
+  - `OPENAI_COMPAT_BASE_REASONING`, `OPENAI_COMPAT_BASE_NON_REASONING`
+  - `OPENAI_COMPAT_STRUCTURED_METHOD` (`function_calling` by default)
+
+Runtime safety and debug controls:
+- `ENABLE_RESEARCH_REQUESTS` (`true` by default): allow Generation/Reflection/Ranking to request orchestrated research tasks.
+- `MAX_ORCH_TASKS` (`3` by default): cap number of worker tasks dispatched per orchestrator call.
+- `MAX_TOOL_CALLS_PER_MESSAGE` (`6` by default): cap tool calls executed from one LLM message.
+- `MAX_SUPERVISOR_STEPS` (`0` by default): hard safety cap for supervisor visits (`0` disables the cap).
+- `ALLOW_SYNTHETIC_FALLBACK_DSG` (`false` by default): allow deterministic placeholder DSG fallback when structured generation fails.
+- `FAIL_ON_DEGRADED_RUN` (`true` by default): mark run as failed when degraded execution signals are detected.
 
 ## Demo Workflow
 

@@ -1,6 +1,5 @@
 from typing import Literal
 
-from IPython.display import Markdown, display
 from langchain_core.messages import HumanMessage, SystemMessage
 from langgraph.types import Command
 
@@ -18,7 +17,7 @@ def worker_node(task: EngineeringTask) -> Command[Literal["generation"]]:
     print(f"📌 Description: {task.description}")
     print(f"🔁 Returning to: {task.return_to_agent}")
 
-    display(Markdown(f"**Executing Task**: {task.topic}"))
+    print(f"🧾 Executing task: {task.topic}")
 
     # Extract task details
     system_prompt = BRA_PROMPT
@@ -36,14 +35,14 @@ def worker_node(task: EngineeringTask) -> Command[Literal["generation"]]:
 
     # Process any tool calls the worker may request (e.g., web search, Python REPL)
     tool_messages = process_tool_calls(bra_output)
-    messages.extend(tool_messages)  # TODO: check if that's what I want in the end.
+    _ = tool_messages
 
     # Wrap the worker's output with metadata
     worker_analysis = WorkerAnalysis(
         content=bra_output.content,
         from_task=task.topic,
-        step_index=0,  # TODO left at zero for now state.current_step_index,
-        called_by_agent=task.return_to_agent,  # state.current_requesting_agent or "unknown"
+        step_index=task.step_index,
+        called_by_agent=task.return_to_agent,
     )
 
     print(f"✅ [DEBUG] Worker finished. Returning analysis to '{task.return_to_agent}'.")

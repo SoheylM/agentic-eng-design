@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
+import os
 import time
 from datetime import datetime
 from pathlib import Path
@@ -69,6 +70,7 @@ def _run_once(config: ExperimentConfig, request: str, batch_id: str, base_dir: P
         "error": None,
         "n_dsgs": 0,
         "wall_time": None,
+        "degraded_reasons": [],
     }
 
     try:
@@ -87,20 +89,72 @@ def _run_once(config: ExperimentConfig, request: str, batch_id: str, base_dir: P
         outdir = base_dir / batch_id / config.run_folder_name
         outdir.mkdir(parents=True, exist_ok=True)
 
-        # Thread ID now includes batch subfolder
-        thread_id = f"{batch_id}/{config.run_folder_name}"
+        # Thread ID aligns with actual output folder under runs/ so DSG snapshots
+        # and metadata counts stay consistent even when --output-dir is nested.
+        try:
+            thread_id = str(outdir.relative_to("runs"))
+        except ValueError:
+            thread_id = str(outdir)
 
         # Run the workflow (it dumps DSGs to "runs/<thread_id>/stepXX_*.json")
-        wf_mod.run_once(request, thread_id=thread_id)
+        final_state = wf_mod.run_once(request, thread_id=thread_id)
+
+        state_values: dict[str, Any] = {}
+        if hasattr(final_state, "values") and isinstance(final_state.values, dict):
+            state_values = final_state.values
+        elif isinstance(final_state, dict):
+            state_values = final_state
+        elif hasattr(final_state, "__dict__"):
+            state_values = dict(final_state.__dict__)
+
+        degraded_reasons: list[str] = []
+        supervisor_status = str(state_values.get("supervisor_status", ""))
+        if supervisor_status.startswith("terminated_by_limit"):
+            degraded_reasons.append("Workflow terminated by MAX_SUPERVISOR_STEPS safety limit.")
+
+        note_keys = [
+            "generation_notes",
+            "reflection_notes",
+            "ranking_notes",
+            "meta_review_notes",
+            "supervisor_notes",
+        ]
+        degraded_markers = [
+            "fallback",
+            "unavailable",
+            "empty/unparsed",
+            "terminated",
+            "no proposals",
+        ]
+        for key in note_keys:
+            notes = state_values.get(key) or []
+            if isinstance(notes, str):
+                notes = [notes]
+            if not isinstance(notes, list):
+                continue
+            for note in notes:
+                low = str(note).lower()
+                if any(marker in low for marker in degraded_markers):
+                    degraded_reasons.append(f"{key}: {note}")
+
+        degraded_reasons = list(dict.fromkeys(degraded_reasons))
 
         # Collect outputs
         if outdir.exists():
             dsgs = list(outdir.glob("*.json"))
+            fail_on_degraded = os.getenv("FAIL_ON_DEGRADED_RUN", "true").strip().lower() in {"1", "true", "yes", "on"}
+            success = True
+            error = None
+            if degraded_reasons and fail_on_degraded:
+                success = False
+                error = "Degraded workflow execution: " + "; ".join(degraded_reasons[:3])
             run_metadata.update(
                 {
-                    "success": True,
+                    "success": success,
+                    "error": error,
                     "n_dsgs": len(dsgs),
                     "wall_time": time.time() - start_time,
+                    "degraded_reasons": degraded_reasons,
                 }
             )
         else:

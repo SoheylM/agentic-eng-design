@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from typing import Literal
 
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -68,11 +69,13 @@ def ranking_node(state: State) -> Command[Literal["orchestrator", "meta_review"]
     ]
 
     # ── LLM call (structured output expected) ──────────────────────────────
-    rk_out = ranking_agent.invoke(
-        [
-            SystemMessage(content=RA_PROMPT),
-            HumanMessage(
-                content=f"""
+    rk_out = None
+    try:
+        rk_out = ranking_agent.invoke(
+            [
+                SystemMessage(content=RA_PROMPT),
+                HumanMessage(
+                    content=f"""
 Supervisor instructions: {sup_instr}
 
 Cahier des Charges: {cdc_text}
@@ -80,9 +83,28 @@ Cahier des Charges: {cdc_text}
 Proposal briefs:
 {prop_briefs}
 """
-            ),
-        ]
-    )
+                ),
+            ]
+        )
+    except Exception as e:
+        print(f"   ⚠️  ranking structured output failed: {e}")
+
+    if rk_out is None or not hasattr(rk_out, "rankings"):
+        print("   ⚠️  ranking returned empty/unparsed output; using fallback scores")
+        for idx, prop in enumerate(recent_props):
+            if prop.grade is None:
+                prop.grade = float(max(1, len(recent_props) - idx))
+            if not prop.ranking_justification:
+                prop.ranking_justification = "Fallback ranking due to structured-output failure."
+            prop.ranking_iteration_index = iter_now
+        return Command(
+            update={
+                "ranking_iteration": iter_now,
+                "ranking_notes": ["Structured ranking unavailable; applied fallback ranking."],
+                "current_tasks_count": 0,
+            },
+            goto="meta_review",
+        )
 
     print(f"   • LLM produced {len(rk_out.rankings)} ranking items")
 
@@ -129,6 +151,13 @@ Proposal briefs:
 # ──────────────────────────────────────────────────────────────────────────────
 def _need_more_research_ranking(props: list[Proposal], state: State) -> str | None:
     """Ask an LLM whether the ranking stage needs more external research."""
+    if os.getenv("ENABLE_RESEARCH_REQUESTS", "true").strip().lower() in {"0", "false", "no", "off"}:
+        return None
+
+    if any(a.called_by_agent == "ranking" for a in state.analyses):
+        print("   • ranking research already available; skipping extra research")
+        return None
+
     sup_instr = state.supervisor_instructions[-1] if state.supervisor_instructions else "No instructions."
     cdc_text = state.cahier_des_charges or "No Cahier des Charges."
 
@@ -156,12 +185,16 @@ If yes, output ONE clear task for the Orchestrator.
 If no, answer exactly:  "No additional research is needed."
 """
 
-    resp = base_model.invoke(
-        [
-            SystemMessage(content=RESEARCH_PROMPT_RANKING),
-            HumanMessage(content=question),
-        ]
-    ).content
+    try:
+        resp = base_model.invoke(
+            [
+                SystemMessage(content=RESEARCH_PROMPT_RANKING),
+                HumanMessage(content=question),
+            ]
+        ).content
+    except Exception as e:
+        print(f"   • ranking research decision failed ({e}); skipping extra research")
+        return None
     resp_clean = remove_think_tags(resp).strip()
 
     if resp_clean.lower().startswith("no additional research"):
